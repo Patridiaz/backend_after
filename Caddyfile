@@ -12,3 +12,8 @@ api.compras.eduhuechuraba.cl {
     # host.docker.internal redirige al puerto 3008 del host, donde correrá el backend de compras
     reverse_proxy host.docker.internal:3008
 }
+
+api.ecommerce.axus.cl {
+    reverse_proxy backend:3009
+}
+
