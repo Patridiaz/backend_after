@@ -17,3 +17,6 @@ api.ecommerce.axus.cl {
     reverse_proxy host.docker.internal:3009
 }
 
+api.axus.cl {
+    reverse_proxy host.docker.internal:3010
+}
