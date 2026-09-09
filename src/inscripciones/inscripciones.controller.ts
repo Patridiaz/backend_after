@@ -1484,8 +1484,6 @@ export class InscripcionesController {
                 
                 return { status: 'SUCCESS', message: result.message };
             } else if (result.status === 'WAIT_LIST') {
-                console.log(`📧 Enviando Lista de Espera post-commit: ${result.dto.emailApoderado}`);
-                
                 this.mailService.sendWaitListConfirmation(
                     result.dto.emailApoderado.toLowerCase(),
                     result.dto.nombres,

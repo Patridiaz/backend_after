@@ -184,7 +184,6 @@ export class AuthService {
             data: { password: newHash }
           });
           esValido = true;
-          console.log(`🛡️ Credenciales auto-sanadas para apoderado ID: ${apoderado.id}`);
         }
       }
 

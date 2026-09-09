@@ -422,7 +422,6 @@ export class MailService {
         subject: `⭐ Racha de Asistencia: ${alumnoNombre} (${consecutivas} clases)`,
         html: htmlContent,
       });
-      console.log(`✅ Email de asistencia (${consecutivas}) enviado a: ${to}`);
       return true;
     } catch (error) {
       console.error('Error enviando correo de asistencia consecutiva:', error);
