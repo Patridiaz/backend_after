@@ -444,7 +444,7 @@ export class InscripcionesController {
       const presentes = asistenciasTaller.filter(a => a.estado === 'P' || a.estado === 'PRESENTE').length;
       const ausentes = asistenciasTaller.filter(a => a.estado === 'A' || a.estado === 'AUSENTE').length;
       const justificados = asistenciasTaller.filter(a => a.estado === 'J' || a.estado === 'JUSTIFICADO').length;
-      const porcentajeAsistencia = totalSesiones > 0 ? Math.round((presentes / totalSesiones) * 1000) / 10 : 0;
+      const porcentajeAsistencia = totalSesiones > 0 ? Math.round(((presentes + justificados) / totalSesiones) * 1000) / 10 : 0;
 
       alumnoMap.get(alumno.id).talleres.push({
         inscripcionId: ins.id,
