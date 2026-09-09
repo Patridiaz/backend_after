@@ -121,6 +121,430 @@ export class InscripcionesController {
     };
   }
 
+  // --- 📊 REPORTE CONSOLIDADO DE PARTICIPANTES Y ASISTENCIA ---
+
+  @Get('reporte-participantes')
+  async getReporteParticipantes(
+    @Query('sedeId') sedeId?: string,
+    @Query('tallerId') tallerId?: string,
+    @Query('establecimientoId') establecimientoId?: string,
+    @Query('search') search?: string
+  ) {
+    return this.buildReporteParticipantesData({
+      sedeId: sedeId ? +sedeId : undefined,
+      tallerId: tallerId ? +tallerId : undefined,
+      establecimientoId: establecimientoId ? +establecimientoId : undefined,
+      search: search?.trim()
+    });
+  }
+
+  @Get('reporte-participantes/csv')
+  async exportReporteParticipantesCsv(
+    @Res() res: any,
+    @Query('sedeId') sedeId?: string,
+    @Query('tallerId') tallerId?: string,
+    @Query('establecimientoId') establecimientoId?: string,
+    @Query('search') search?: string
+  ) {
+    const data = await this.buildReporteParticipantesData({
+      sedeId: sedeId ? +sedeId : undefined,
+      tallerId: tallerId ? +tallerId : undefined,
+      establecimientoId: establecimientoId ? +establecimientoId : undefined,
+      search: search?.trim()
+    });
+
+    const filename = `reporte_participantes_${new Date().toISOString().split('T')[0]}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+
+    const escapeCsv = (val: any) => {
+      if (val === null || val === undefined) return '';
+      const str = String(val).replace(/"/g, '""');
+      return str.includes(';') || str.includes('"') || str.includes('\n') || str.includes('\r')
+        ? `"${str}"`
+        : str;
+    };
+
+    const header = [
+      'RUT Alumno',
+      'Nombres',
+      'Apellidos',
+      'Fecha Nacimiento',
+      'Edad',
+      'Sexo / Género',
+      'Código Sexo',
+      'Establecimiento Procedencia',
+      'Curso / Nivel Educativo',
+      'Taller / Disciplina',
+      'Sede Taller',
+      'Fecha Inscripción',
+      'Estado Inscripción',
+      'Total Sesiones Taller',
+      'Presentes Taller',
+      'Ausentes Taller',
+      'Justificados Taller',
+      '% Asistencia Taller',
+      '% Asistencia Global Alumno'
+    ].join(';');
+
+    const rows: string[] = [];
+
+    data.participantes.forEach((part: any) => {
+      part.talleres.forEach((t: any) => {
+        rows.push([
+          escapeCsv(part.rut),
+          escapeCsv(part.nombres),
+          escapeCsv(part.apellidos),
+          escapeCsv(part.fechaNacimiento || 'No registrada'),
+          escapeCsv(part.edad !== null ? part.edad : 'No calculable'),
+          escapeCsv(part.sexo),
+          escapeCsv(part.genero),
+          escapeCsv(part.establecimiento),
+          escapeCsv(part.curso),
+          escapeCsv(t.nombre),
+          escapeCsv(t.sede),
+          escapeCsv(t.fechaInscripcion ? new Date(t.fechaInscripcion).toISOString().split('T')[0] : ''),
+          escapeCsv(t.estado),
+          escapeCsv(t.asistencia.totalSesiones),
+          escapeCsv(t.asistencia.presentes),
+          escapeCsv(t.asistencia.ausentes),
+          escapeCsv(t.asistencia.justificados),
+          escapeCsv(`${t.asistencia.porcentajeAsistencia}%`),
+          escapeCsv(`${part.asistenciaGlobal?.porcentajeAsistencia ?? t.asistencia.porcentajeAsistencia}%`)
+        ].join(';'));
+      });
+    });
+
+    const csvContent = '\uFEFF' + [header, ...rows].join('\r\n');
+    res.send(csvContent);
+  }
+
+  private async buildReporteParticipantesData(filters: {
+    sedeId?: number;
+    tallerId?: number;
+    establecimientoId?: number;
+    search?: string;
+  }) {
+    const inscripcionWhere: any = { activo: true };
+
+    if (filters.tallerId) {
+      inscripcionWhere.tallerId = filters.tallerId;
+    }
+    if (filters.sedeId) {
+      inscripcionWhere.taller = { ...(inscripcionWhere.taller || {}), sedeId: filters.sedeId };
+    }
+    if (filters.establecimientoId) {
+      inscripcionWhere.alumno = { ...(inscripcionWhere.alumno || {}), establecimientoId: filters.establecimientoId };
+    }
+    if (filters.search) {
+      inscripcionWhere.alumno = {
+        ...(inscripcionWhere.alumno || {}),
+        OR: [
+          { rut: { contains: filters.search } },
+          { nombres: { contains: filters.search } },
+          { apellidos: { contains: filters.search } }
+        ]
+      };
+    }
+
+    // 1. Obtenemos todas las inscripciones activas con sus relaciones completas
+    const inscripciones = await this.prisma.inscripcion.findMany({
+      where: inscripcionWhere,
+      include: {
+        taller: {
+          include: { sede: true }
+        },
+        alumno: {
+          include: {
+            establecimiento: true,
+            cursoAlumno: true,
+            asistencias: {
+              include: {
+                taller: { select: { id: true, nombre: true } }
+              },
+              orderBy: { fecha: 'asc' }
+            }
+          }
+        }
+      },
+      orderBy: { fecha: 'desc' }
+    });
+
+    // 2. Traer todos los registros SIGE para hacer match exhaustivo
+    const sigeList = await this.prisma.alumnoSige.findMany({
+      include: { sede: true },
+      orderBy: { anio: 'desc' }
+    });
+
+    // Índices de búsqueda rápida y tolerante
+    const sigeByRutMap = new Map<string, any>();
+    const sigeByBodyMap = new Map<string, any>();
+    const sigeByNameMap = new Map<string, any>();
+
+    const normalizeText = (t?: string | null) =>
+      t ? t.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '') : '';
+
+    sigeList.forEach(s => {
+      // Clave por RUNC completo
+      if (s.runc) {
+        const clean = s.runc.replace(/[^0-9Kk]/g, '').toUpperCase();
+        const cleanNoZeros = clean.replace(/^0+/, '');
+        if (clean && !sigeByRutMap.has(clean)) sigeByRutMap.set(clean, s);
+        if (cleanNoZeros && !sigeByRutMap.has(cleanNoZeros)) sigeByRutMap.set(cleanNoZeros, s);
+        
+        const body = cleanNoZeros.length > 1 ? cleanNoZeros.slice(0, -1) : cleanNoZeros;
+        if (body && !sigeByBodyMap.has(body)) sigeByBodyMap.set(body, s);
+      }
+
+      // Clave por RUN numérico (sin DV)
+      if (s.run) {
+        const runClean = s.run.replace(/[^0-9]/g, '').replace(/^0+/, '');
+        if (runClean && !sigeByBodyMap.has(runClean)) sigeByBodyMap.set(runClean, s);
+        if (runClean && !sigeByRutMap.has(runClean)) sigeByRutMap.set(runClean, s);
+      }
+
+      // Clave por Nombre + Apellido Paterno
+      const nameKey = `${normalizeText(s.nombres)} ${normalizeText(s.apellidoPaterno)}`.trim();
+      if (nameKey && !sigeByNameMap.has(nameKey)) {
+        sigeByNameMap.set(nameKey, s);
+      }
+    });
+
+    // Función auxiliar para parsear fechas de nacimiento
+    const parseFechaNacimiento = (val: any): { date: Date | null; str: string | null; edad: number | null } => {
+      if (!val) return { date: null, str: null, edad: null };
+      let parsedDate: Date | null = null;
+      let dateStr: string | null = null;
+
+      if (val instanceof Date && !isNaN(val.getTime())) {
+        parsedDate = val;
+        dateStr = val.toISOString().split('T')[0];
+      } else if (typeof val === 'string') {
+        const s = val.trim();
+        if (/^\d{4}-\d{2}-\d{2}/.test(s)) {
+          const d = new Date(s);
+          if (!isNaN(d.getTime())) {
+            parsedDate = d;
+            dateStr = s.split('T')[0];
+          }
+        } else {
+          const parts = s.split(/[\/\-]/);
+          if (parts.length === 3) {
+            if (parts[0].length === 4) {
+              const d = new Date(+parts[0], +parts[1] - 1, +parts[2]);
+              if (!isNaN(d.getTime())) {
+                parsedDate = d;
+                dateStr = `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
+              }
+            } else {
+              const d = new Date(+parts[2], +parts[1] - 1, +parts[0]);
+              if (!isNaN(d.getTime())) {
+                parsedDate = d;
+                dateStr = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+              }
+            }
+          }
+        }
+      }
+
+      let edad: number | null = null;
+      if (parsedDate) {
+        try {
+          edad = differenceInYears(new Date(), parsedDate);
+        } catch (e) {}
+      }
+
+      return { date: parsedDate, str: dateStr, edad };
+    };
+
+    // 3. Agrupamos por Alumno único
+    const alumnoMap = new Map<number, any>();
+
+    inscripciones.forEach(ins => {
+      const alumno = ins.alumno;
+      const rutClean = alumno.rut.replace(/[^0-9Kk]/g, '').toUpperCase();
+      const rutCleanNoZeros = rutClean.replace(/^0+/, '');
+      const rutBody = rutCleanNoZeros.length > 1 ? rutCleanNoZeros.slice(0, -1) : rutCleanNoZeros;
+      const nameKey = `${normalizeText(alumno.nombres)} ${normalizeText(alumno.apellidos)}`.trim();
+
+      // Búsqueda jerárquica en SIGE
+      const sigeData =
+        sigeByRutMap.get(rutCleanNoZeros) ||
+        sigeByRutMap.get(rutClean) ||
+        sigeByBodyMap.get(rutBody) ||
+        sigeByNameMap.get(nameKey) ||
+        null;
+
+      if (!alumnoMap.has(alumno.id)) {
+        // Cálculo de fecha de nacimiento y edad (prioridad Alumno, fallback SIGE)
+        let fechaInfo = parseFechaNacimiento(alumno.fechaNacimiento);
+        if (!fechaInfo.date && sigeData?.fechaNacimiento) {
+          fechaInfo = parseFechaNacimiento(sigeData.fechaNacimiento);
+        }
+
+        // Sexo / Género desde AlumnoSige (F o M)
+        let sexo = 'No registrado';
+        let genero = 'N/R'; // 'F' | 'M' | 'N/R'
+
+        if (sigeData?.genero) {
+          const gen = sigeData.genero.toString().trim().toUpperCase();
+          if (gen === 'F' || gen === 'FEMENINO' || gen === 'MUJER' || gen === '2') {
+            sexo = 'Femenino';
+            genero = 'F';
+          } else if (gen === 'M' || gen === 'MASCULINO' || gen === 'HOMBRE' || gen === '1') {
+            sexo = 'Masculino';
+            genero = 'M';
+          } else {
+            sexo = sigeData.genero;
+            genero = gen;
+          }
+        }
+
+        // Establecimiento de procedencia
+        const establecimiento =
+          alumno.establecimiento?.nombre ||
+          sigeData?.sede?.nombre ||
+          'Particular / No informado';
+
+        // Curso y Nivel Educativo
+        let curso = 'No informado';
+        if (alumno.cursoAlumno) {
+          curso = `${alumno.cursoAlumno.descGrado} ${alumno.cursoAlumno.letraCurso}`.trim();
+        } else if (alumno.curso) {
+          curso = alumno.curso;
+        } else if (sigeData?.descGrado) {
+          curso = `${sigeData.descGrado} ${sigeData.letraCurso || ''}`.trim();
+        }
+
+        const nivelEducativo =
+          alumno.cursoAlumno?.descGrado ||
+          sigeData?.descGrado ||
+          'No informado';
+
+        alumnoMap.set(alumno.id, {
+          alumnoId: alumno.id,
+          rut: alumno.rut,
+          nombres: alumno.nombres,
+          apellidos: alumno.apellidos,
+          fechaNacimiento: fechaInfo.str,
+          edad: fechaInfo.edad,
+          sexo,             // "Femenino" | "Masculino" | "No registrado"
+          genero,           // "F" | "M" | "N/R"
+          sexoCodigo: genero, // Alias directo
+          establecimiento,
+          curso,
+          nivelEducativo,
+          talleres: []
+        });
+      }
+
+      // Procesar asistencias para este taller en particular
+      const asistenciasTaller = alumno.asistencias.filter(a => a.tallerId === ins.tallerId);
+      const totalSesiones = asistenciasTaller.length;
+      const presentes = asistenciasTaller.filter(a => a.estado === 'P' || a.estado === 'PRESENTE').length;
+      const ausentes = asistenciasTaller.filter(a => a.estado === 'A' || a.estado === 'AUSENTE').length;
+      const justificados = asistenciasTaller.filter(a => a.estado === 'J' || a.estado === 'JUSTIFICADO').length;
+      const porcentajeAsistencia = totalSesiones > 0 ? Math.round((presentes / totalSesiones) * 1000) / 10 : 0;
+
+      alumnoMap.get(alumno.id).talleres.push({
+        inscripcionId: ins.id,
+        tallerId: ins.taller.id,
+        nombre: ins.taller.nombre,
+        sede: ins.taller.sede.nombre,
+        fechaInscripcion: ins.fecha,
+        estado: ins.estado,
+        asistencia: {
+          totalSesiones,
+          presentes,
+          ausentes,
+          justificados,
+          porcentajeAsistencia,
+          historial: asistenciasTaller.map(a => ({
+            fecha: a.fecha.toISOString().split('T')[0],
+            estado: a.estado
+          }))
+        }
+      });
+    });
+
+    const participantes = Array.from(alumnoMap.values());
+
+    // 4. Construcción de métricas globales y asistencia consolidada por alumno
+    const totalEstudiantesUnicos = participantes.length;
+    const totalInscripciones = inscripciones.length;
+
+    const distribucionSexo = { masculino: 0, femenino: 0, noRegistrado: 0, M: 0, F: 0 };
+    const distribucionEstablecimiento: Record<string, number> = {};
+    const distribucionNivel: Record<string, number> = {};
+    let sumaPorcentajeAsistencia = 0;
+    let totalConAsistencia = 0;
+
+    participantes.forEach(p => {
+      // Conteo de sexo / género
+      if (p.genero === 'M' || p.sexo === 'Masculino') {
+        distribucionSexo.masculino++;
+        distribucionSexo.M++;
+      } else if (p.genero === 'F' || p.sexo === 'Femenino') {
+        distribucionSexo.femenino++;
+        distribucionSexo.F++;
+      } else {
+        distribucionSexo.noRegistrado++;
+      }
+
+      // Distribución por establecimiento
+      distribucionEstablecimiento[p.establecimiento] = (distribucionEstablecimiento[p.establecimiento] || 0) + 1;
+
+      // Distribución por nivel
+      distribucionNivel[p.nivelEducativo] = (distribucionNivel[p.nivelEducativo] || 0) + 1;
+
+      // Calcular asistencia global del alumno (sumando todos sus talleres)
+      let totalSesionesAlumno = 0;
+      let presentesAlumno = 0;
+      let ausentesAlumno = 0;
+      let justificadosAlumno = 0;
+
+      p.talleres.forEach((t: any) => {
+        totalSesionesAlumno += t.asistencia.totalSesiones;
+        presentesAlumno += t.asistencia.presentes;
+        ausentesAlumno += t.asistencia.ausentes;
+        justificadosAlumno += t.asistencia.justificados;
+
+        if (t.asistencia.totalSesiones > 0) {
+          sumaPorcentajeAsistencia += t.asistencia.porcentajeAsistencia;
+          totalConAsistencia++;
+        }
+      });
+
+      const porcentajeAsistenciaAlumno = totalSesionesAlumno > 0
+        ? Math.round((presentesAlumno / totalSesionesAlumno) * 1000) / 10
+        : 0;
+
+      p.asistenciaGlobal = {
+        totalSesiones: totalSesionesAlumno,
+        presentes: presentesAlumno,
+        ausentes: ausentesAlumno,
+        justificados: justificadosAlumno,
+        porcentajeAsistencia: porcentajeAsistenciaAlumno
+      };
+    });
+
+    const promedioAsistenciaGlobal = totalConAsistencia > 0
+      ? Math.round((sumaPorcentajeAsistencia / totalConAsistencia) * 10) / 10
+      : 0;
+
+    return {
+      resumen: {
+        totalEstudiantesUnicos,
+        totalInscripciones,
+        promedioAsistenciaGlobal,
+        distribucionSexo,
+        distribucionEstablecimiento,
+        distribucionNivel
+      },
+      participantes
+    };
+  }
+
   @Get('ficha/:id')
   @UseGuards(AuthGuard('jwt'))
   async getFichaInscripcion(@Param('id') id: string, @Req() req: any) {
@@ -344,7 +768,7 @@ export class InscripcionesController {
   // 🚀 PROMOCIÓN DE CUPOS: De Espera a Inscrito Oficial
   @Post('admin/promover/:idEspera')
   @UseGuards(AuthGuard('jwt'))
-  async promoverAlumno(@Param('idEspera') idEspera: string, @Req() req: any, @Res({ passthrough: true }) response: Response) {
+  async promoverAlumno(@Param('idEspera') idEspera: string, @Req() req: any, @Res({ passthrough: true }) response: any) {
     this.checkAdminOrCoordinador(req.user);
     const searchId = +idEspera;
 
@@ -883,7 +1307,7 @@ export class InscripcionesController {
   }
 
   @Post('nueva')
-  async inscribir(@Body() dto: CreateInscripcioneDto, @Res({ passthrough: true }) response: Response) {
+  async inscribir(@Body() dto: CreateInscripcioneDto, @Res({ passthrough: true }) response: any) {
     const maxRetries = 5;
     let lastError: any = null;
 
