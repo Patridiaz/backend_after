@@ -26,5 +26,5 @@ apicompras.axus.cl {
 }
 
 api.bodega.eduhuechuraba.cl {
-    reverse_proxy bodega-api:3005
+    reverse_proxy host.docker.internal:3005
 }
